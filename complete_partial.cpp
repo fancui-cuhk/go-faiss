@@ -231,43 +231,48 @@ extern "C" int gofaiss_absorb_lists_from_complete(
 	}
 }
 
-extern "C" int gofaiss_adopt_invlist_block(
+static int attach_invlist_block(
 		void* index,
 		void* block,
 		size_t block_bytes,
 		const GofaissInvlistSpan* spans,
-		size_t n_spans) {
+		size_t n_spans,
+		bool take_ownership,
+		size_t file_code_size) {
 	g_err.clear();
 	if (index == nullptr || block == nullptr || (n_spans > 0 && spans == nullptr)) {
-		g_err = "adopt_invlist_block: nil argument";
+		g_err = "attach_invlist_block: nil argument";
 		return -1;
 	}
 	bool taken = false;
-	std::shared_ptr<MmapBlock> owner;
+	std::shared_ptr<faiss::MaybeOwnedVectorOwner> owner;
 	try {
 		auto* ivf = dynamic_cast<faiss::IndexIVF*>(reinterpret_cast<faiss::Index*>(index));
 		if (ivf == nullptr) {
-			g_err = "adopt_invlist_block: not IVF";
+			g_err = "attach_invlist_block: not IVF";
 			return -1;
 		}
 		auto* ils = dynamic_cast<faiss::ArrayInvertedLists*>(ivf->invlists);
-		if (ils == nullptr) {
+		if (ils == nullptr && take_ownership) {
 			faiss::init_ram_invlists(ivf);
 			ils = dynamic_cast<faiss::ArrayInvertedLists*>(ivf->invlists);
 		}
 		if (ils == nullptr) {
-			g_err = "adopt_invlist_block: no ArrayInvertedLists";
+			g_err = "attach_invlist_block: no ArrayInvertedLists";
 			return -1;
 		}
-		if (ils->code_size == faiss::InvertedLists::INVALID_CODE_SIZE) {
+		if (take_ownership && ils->code_size == faiss::InvertedLists::INVALID_CODE_SIZE) {
 			ils->code_size = ivf->code_size;
 		}
-		if (ils->code_size != ivf->code_size) {
-			g_err = "adopt_invlist_block: code_size mismatch";
+		if (ils->code_size == 0 || ils->code_size != ivf->code_size ||
+				(!take_ownership && file_code_size != ils->code_size)) {
+			g_err = "attach_invlist_block: code_size mismatch";
 			return -1;
 		}
-		owner = std::make_shared<MmapBlock>(block, block_bytes);
-		taken = true;
+		if (take_ownership) {
+			owner = std::make_shared<MmapBlock>(block, block_bytes);
+			taken = true;
+		}
 		if (n_spans == 0) {
 			owner.reset();
 			refresh_ntotal(ivf, ils);
@@ -277,21 +282,18 @@ extern "C" int gofaiss_adopt_invlist_block(
 		for (size_t i = 0; i < n_spans; i++) {
 			const GofaissInvlistSpan& sp = spans[i];
 			if (sp.list_id < 0 || static_cast<size_t>(sp.list_id) >= ils->nlist) {
-				g_err = "adopt_invlist_block: list id out of range";
-				owner.reset();
-				return -2;
+				g_err = "attach_invlist_block: list id out of range";
+				return taken ? -2 : -1;
 			}
 			if (sp.nvec == 0 || ils->list_size(static_cast<size_t>(sp.list_id)) > 0) {
 				continue;
 			}
-			size_t code_bytes = sp.nvec * ils->code_size;
-			size_t id_bytes = sp.nvec * sizeof(faiss::idx_t);
-			if (sp.code_off > block_bytes || code_bytes > block_bytes - sp.code_off ||
-					sp.id_off > block_bytes || id_bytes > block_bytes - sp.id_off ||
-					(sp.id_off % sizeof(faiss::idx_t)) != 0) {
-				g_err = "adopt_invlist_block: span out of block";
-				owner.reset();
-				return -2;
+			if (sp.code_off > block_bytes || sp.nvec > (block_bytes - sp.code_off) / ils->code_size ||
+					sp.id_off > block_bytes || sp.nvec > (block_bytes - sp.id_off) / sizeof(faiss::idx_t) ||
+					reinterpret_cast<uintptr_t>(base + sp.id_off) % alignof(faiss::idx_t) != 0 ||
+					(!take_ownership && reinterpret_cast<uintptr_t>(base + sp.code_off) % alignof(float) != 0)) {
+				g_err = "attach_invlist_block: invalid span";
+				return taken ? -2 : -1;
 			}
 		}
 		size_t adopted = 0;
@@ -320,6 +322,23 @@ extern "C" int gofaiss_adopt_invlist_block(
 		}
 		return -2;
 	}
+}
+
+extern "C" int gofaiss_adopt_invlist_block(
+		void* index, void* block, size_t block_bytes,
+		const GofaissInvlistSpan* spans, size_t n_spans) {
+	return attach_invlist_block(index, block, block_bytes, spans, n_spans, true, 0);
+}
+
+extern "C" int gofaiss_borrow_invlist_block(
+		void* index, void* block, size_t block_bytes, size_t code_size,
+		const GofaissInvlistSpan* spans, size_t n_spans) {
+	return attach_invlist_block(index, block, block_bytes, spans, n_spans, false, code_size);
+}
+
+extern "C" size_t gofaiss_ivf_code_size(void* index) {
+	auto* ivf = dynamic_cast<faiss::IndexIVF*>(reinterpret_cast<faiss::Index*>(index));
+	return ivf == nullptr ? 0 : ivf->code_size;
 }
 
 extern "C" int64_t gofaiss_ivf_resident_list_bytes(void* index) {

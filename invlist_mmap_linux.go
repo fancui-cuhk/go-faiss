@@ -67,12 +67,19 @@ func readPayloadBlock(f *os.File, ranges []mergedRange, oDirect bool) (block []b
 			}
 			aoff := rg.start - rg.start%page64
 			extra = int(rg.start - aoff)
+			if n > int(^uint(0)>>1)-extra-(page-1) {
+				return nil, nil, nil, fmt.Errorf("aligned invlist range too large")
+			}
 			alen = extra + n
 			alen = (alen + page - 1) / page * page
 			fileOff = aoff
 		}
 		if rem := cursor % page; rem != 0 {
-			cursor += page - rem
+			pad := page - rem
+			if cursor > int(^uint(0)>>1)-pad {
+				return nil, nil, nil, fmt.Errorf("invlist payload too large")
+			}
+			cursor += pad
 		}
 		if cursor > int(^uint(0)>>1)-alen {
 			return nil, nil, nil, fmt.Errorf("invlist payload too large")

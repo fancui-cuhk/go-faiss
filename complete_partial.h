@@ -53,6 +53,17 @@ int gofaiss_adopt_invlist_block(
 		const GofaissInvlistSpan* spans,
 		size_t n_spans);
 
+size_t gofaiss_ivf_code_size(void* index);
+
+/* Non-owning views; the caller keeps the block live until index destruction, even on error. */
+int gofaiss_borrow_invlist_block(
+		void* index,
+		void* block,
+		size_t block_bytes,
+		size_t code_size,
+		const GofaissInvlistSpan* spans,
+		size_t n_spans);
+
 #ifdef __cplusplus
 }
 #endif

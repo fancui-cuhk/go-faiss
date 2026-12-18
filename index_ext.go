@@ -286,18 +286,20 @@ func SearchPreassigned(idx Index, x []float32, k int64, clusterIDs []int64, cent
 
 // InvlistPayload is one inverted list already in process memory (codes + ids).
 // Codes is nvec * code_size bytes; IDs is nvec labels.
-// Codes may alias an mmap read buffer. ReleaseInvlistPayloads drops that
-// buffer; the faiss index keeps its own copy.
+// Codes and IDs may alias an mmap read buffer until ReleaseInvlistPayloads.
 type InvlistPayload struct {
-	ListID  int64
-	Codes   []byte
-	IDs     []int64
-	release *payloadRelease
+	ListID    int64
+	Codes     []byte
+	IDs       []int64
+	release   *payloadRelease
+	mappedIDs bool
 }
 
 type payloadRelease struct {
-	once sync.Once
-	fn   func()
+	once     sync.Once
+	fn       func()
+	block    []byte
+	codeSize uint64
 }
 
 func (p *payloadRelease) call() {
@@ -308,7 +310,7 @@ func (p *payloadRelease) call() {
 }
 
 // ReleaseInvlistPayloads drops read buffers held by lists.
-// Safe to call more than once. Does not free lists already installed in faiss.
+// Safe to call more than once. Delete any index borrowing the buffers first.
 func ReleaseInvlistPayloads(lists []InvlistPayload) {
 	for i := range lists {
 		lists[i].Codes = nil
@@ -362,6 +364,15 @@ func ReadInvlists(invlistBasePath string, listIDs, fileIDs []int64) ([]InvlistPa
 // seekGapBytes 0 still joins clusters that touch (gap 0); a hole bigger than
 // seekGapBytes stays two ReadAts.
 func ReadInvlistsGap(invlistBasePath string, listIDs, fileIDs []int64, seekGapBytes uint64) ([]InvlistPayload, InvlistReadStats, error) {
+	return readInvlistsGap(invlistBasePath, listIDs, fileIDs, seekGapBytes, false)
+}
+
+// ReadQueryInvlists reads lists whose codes and IDs may share the read mapping.
+func ReadQueryInvlists(invlistBasePath string, listIDs, fileIDs []int64, seekGapBytes uint64) ([]InvlistPayload, InvlistReadStats, error) {
+	return readInvlistsGap(invlistBasePath, listIDs, fileIDs, seekGapBytes, true)
+}
+
+func readInvlistsGap(invlistBasePath string, listIDs, fileIDs []int64, seekGapBytes uint64, borrow bool) ([]InvlistPayload, InvlistReadStats, error) {
 	if len(listIDs) != len(fileIDs) {
 		return nil, InvlistReadStats{}, fmt.Errorf("ReadInvlists: list_ids (%d) and file_ids (%d) differ", len(listIDs), len(fileIDs))
 	}
@@ -375,7 +386,7 @@ func ReadInvlistsGap(invlistBasePath string, listIDs, fileIDs []int64, seekGapBy
 	var out []InvlistPayload
 	var st InvlistReadStats
 	for fid, wanted := range byFile {
-		part, partSt, err := readInvlistFile(fmt.Sprintf("%s_invlists_%d", invlistBasePath, fid), wanted, seekGapBytes)
+		part, partSt, err := readInvlistFile(fmt.Sprintf("%s_invlists_%d", invlistBasePath, fid), wanted, seekGapBytes, borrow)
 		if err != nil {
 			ReleaseInvlistPayloads(out)
 			return nil, st, err
@@ -384,6 +395,81 @@ func ReadInvlistsGap(invlistBasePath string, listIDs, fileIDs []int64, seekGapBy
 		st.add(partSt)
 	}
 	return out, st, nil
+}
+
+// InstallQueryInvlists requires a private IVF clone. Delete it before releasing lists, even on error.
+// The returned bool reports whether the clone uses the read mappings instead of copies.
+func InstallQueryInvlists(idx Index, lists []InvlistPayload) (bool, error) {
+	if idx == nil {
+		return false, fmt.Errorf("InstallQueryInvlists: nil index")
+	}
+	if len(lists) == 0 {
+		return false, nil
+	}
+	indexPtr := unsafe.Pointer(idx.cPtr())
+	codeSize := uint64(C.gofaiss_ivf_code_size(indexPtr))
+	if codeSize == 0 {
+		return false, fmt.Errorf("InstallQueryInvlists: invalid IVF code size")
+	}
+	borrow := C.faiss_IndexIVFFlat_cast(idx.cPtr()) != nil
+	type blockSpans struct {
+		block []byte
+		spans []C.GofaissInvlistSpan
+	}
+	var groups []*blockSpans
+	byBlock := make(map[*payloadRelease]*blockSpans)
+	for _, l := range lists {
+		n := uint64(len(l.IDs))
+		if n == 0 && len(l.Codes) == 0 {
+			continue
+		}
+		if n == 0 || uint64(len(l.Codes))/n != codeSize || uint64(len(l.Codes))%n != 0 ||
+			(l.release != nil && l.release.codeSize != 0 && l.release.codeSize != codeSize) {
+			return false, fmt.Errorf("InstallQueryInvlists: list %d has wrong code size", l.ListID)
+		}
+		if !borrow || !l.mappedIDs || l.release == nil || len(l.release.block) == 0 {
+			borrow = false
+			continue
+		}
+		block := l.release.block
+		base := uintptr(unsafe.Pointer(&block[0]))
+		codes := uintptr(unsafe.Pointer(&l.Codes[0]))
+		ids := uintptr(unsafe.Pointer(&l.IDs[0]))
+		codeOff, idOff := codes-base, ids-base
+		if codes%unsafe.Alignof(float32(0)) != 0 || ids%unsafe.Sizeof(int64(0)) != 0 ||
+			codeOff > uintptr(len(block)) || uintptr(len(l.Codes)) > uintptr(len(block))-codeOff ||
+			idOff > uintptr(len(block)) || n > uint64(uintptr(len(block))-idOff)/8 {
+			borrow = false
+			continue
+		}
+		group := byBlock[l.release]
+		if group == nil {
+			group = &blockSpans{block: block}
+			byBlock[l.release] = group
+			groups = append(groups, group)
+		}
+		group.spans = append(group.spans, C.GofaissInvlistSpan{
+			list_id: C.int64_t(l.ListID), nvec: C.size_t(n),
+			code_off: C.size_t(codeOff), id_off: C.size_t(idOff),
+		})
+	}
+	if !borrow {
+		return false, InstallInvlists(idx, lists)
+	}
+	if len(groups) == 0 {
+		return false, nil
+	}
+	runtime.LockOSThread() // The C++ error string is thread-local.
+	defer runtime.UnlockOSThread()
+	for _, g := range groups {
+		rc := C.gofaiss_borrow_invlist_block(indexPtr, unsafe.Pointer(&g.block[0]),
+			C.size_t(len(g.block)), C.size_t(codeSize), &g.spans[0], C.size_t(len(g.spans)))
+		if rc != 0 {
+			return false, fmt.Errorf("InstallQueryInvlists: %w", completeLastError())
+		}
+	}
+	runtime.KeepAlive(lists)
+	return true, nil
 }
 
 // InstallInvlists copies already-in-memory lists into one mmap block and

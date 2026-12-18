@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"sort"
+	"unsafe"
 )
 
 type invlistLoc struct {
@@ -70,7 +71,12 @@ func (s *InvlistReadStats) add(o InvlistReadStats) {
 	s.RangeBytes += o.RangeBytes
 }
 
-func readInvlistFile(fname string, wanted []int64, seekGapBytes uint64) ([]InvlistPayload, InvlistReadStats, error) {
+var nativeLittleEndian = func() bool {
+	word := uint16(1)
+	return *(*byte)(unsafe.Pointer(&word)) == 1
+}()
+
+func readInvlistFile(fname string, wanted []int64, seekGapBytes uint64, borrow bool) ([]InvlistPayload, InvlistReadStats, error) {
 	need := make(map[int64]struct{}, len(wanted))
 	for _, id := range wanted {
 		need[id] = struct{}{}
@@ -92,7 +98,11 @@ func readInvlistFile(fname string, wanted []int64, seekGapBytes uint64) ([]Invli
 	for i := 0; i+1 < len(idsizes); i += 2 {
 		listID := int64(idsizes[i])
 		nvec := idsizes[i+1]
-		nbytes := nvec*codeSize + nvec*8
+		const maxOffset = uint64(1<<63 - 1)
+		if codeSize > maxOffset-8 || nvec > (maxOffset-off)/(codeSize+8) {
+			return nil, InvlistReadStats{}, fmt.Errorf("ReadInvlists: %s invalid size for list %d", fname, listID)
+		}
+		nbytes := nvec * (codeSize + 8)
 		locs = append(locs, invlistLoc{listID: listID, nvec: nvec, offset: int64(off), bytes: nbytes})
 		present[listID] = struct{}{}
 		off += nbytes
@@ -120,11 +130,15 @@ func readInvlistFile(fname string, wanted []int64, seekGapBytes uint64) ([]Invli
 	if len(ranges) == 0 {
 		return out, InvlistReadStats{}, nil
 	}
-	_, windows, release, err := readPayloadBlock(f, ranges, oDirect)
+	block, windows, release, err := readPayloadBlock(f, ranges, oDirect)
 	if err != nil {
 		return nil, InvlistReadStats{}, fmt.Errorf("ReadInvlists: %s: %w", fname, err)
 	}
 	pr := &payloadRelease{fn: release}
+	if borrow {
+		pr.block = block
+		pr.codeSize = codeSize
+	}
 	var st InvlistReadStats
 	for i, rg := range ranges {
 		st.ReadAts++
@@ -132,19 +146,28 @@ func readInvlistFile(fname string, wanted []int64, seekGapBytes uint64) ([]Invli
 		buf := windows[i]
 		for _, loc := range rg.lists {
 			rel := loc.offset - rg.start
-			if rel < 0 || int(rel)+int(loc.bytes) > len(buf) {
+			if rel < 0 || rel > int64(len(buf)) || loc.bytes > uint64(int64(len(buf))-rel) {
 				pr.call()
 				return nil, st, fmt.Errorf("ReadInvlists: %s list %d outside range", fname, loc.listID)
 			}
 			piece := buf[rel : rel+int64(loc.bytes)]
-			p, err := decodeInvlistPayload(loc, piece, codeSize)
-			if err != nil {
-				pr.call()
-				return nil, st, fmt.Errorf("ReadInvlists: %s list %d: %w", fname, loc.listID, err)
+			codeBytes := int(loc.nvec * codeSize)
+			idPtr := unsafe.Pointer(&piece[codeBytes])
+			var p InvlistPayload
+			if borrow && nativeLittleEndian && codeBytes > 0 &&
+				uintptr(idPtr)%unsafe.Sizeof(int64(0)) == 0 {
+				p = InvlistPayload{
+					ListID: loc.listID, Codes: piece[:codeBytes],
+					IDs: unsafe.Slice((*int64)(idPtr), int(loc.nvec)), mappedIDs: true,
+				}
+			} else {
+				p, err = decodeInvlistPayload(loc, piece, codeSize)
+				if err != nil {
+					pr.call()
+					return nil, st, fmt.Errorf("ReadInvlists: %s list %d: %w", fname, loc.listID, err)
+				}
 			}
-			if p.release == nil {
-				p.release = pr
-			}
+			p.release = pr
 			out = append(out, p)
 		}
 	}
@@ -270,8 +293,8 @@ func readInvlistTable(f *os.File, oDirect bool) (numList, codeSize, idsizesLen u
 	numList = binary.LittleEndian.Uint64(head[0:8])
 	codeSize = binary.LittleEndian.Uint64(head[8:16])
 	idsizesLen = binary.LittleEndian.Uint64(head[16:24])
-	if idsizesLen != numList*2 {
-		return 0, 0, 0, nil, 0, fmt.Errorf("idsizes len %d want %d", idsizesLen, numList*2)
+	if numList > uint64(int(^uint(0)>>1)-24)/16 || idsizesLen != numList*2 {
+		return 0, 0, 0, nil, 0, fmt.Errorf("invalid idsizes len %d for %d lists", idsizesLen, numList)
 	}
 	tableEnd = 24 + int64(idsizesLen)*8
 	raw, err := readInvlistRange(f, 0, int(tableEnd), oDirect)
